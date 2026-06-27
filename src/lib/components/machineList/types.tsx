@@ -3,6 +3,7 @@ export type Machine = {
   _id: string;
   liveKw: number;
   maxPowerConsumption?: number;
-  currentState: "alarm" | "normal" | "unplanned downtime" | "planned downtime";
+  downtimeThreshold?: number;
+  currentState: "on" | "idle" | "in maintenance";
   status: "on" | "off" | "idle";
 };

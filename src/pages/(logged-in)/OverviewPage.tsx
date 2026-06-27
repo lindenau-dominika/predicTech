@@ -4,10 +4,13 @@ import { useNotifications, Report, ReportStatus } from "@/context/NotificationCo
 import { fetchAllMachines } from "@/lib/api/machineApi";
 import { Machine } from "@/lib/components/machineList/types";
 import { getMachineUtilization } from "@/lib/utils/machineSimulation";
+import { useWebSocket } from "@/context/WebSocketContext";
+import { downloadCsv } from "@/lib/utils/exportCsv";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, Cell, PieChart, Pie, Legend,
+  ResponsiveContainer, Cell, LineChart, Line,
 } from "recharts";
+import { Download } from "lucide-react";
 
 // ── Period options ────────────────────────────────────────────────────────────
 const PERIODS = [
@@ -17,6 +20,34 @@ const PERIODS = [
 ] as const;
 type Period = typeof PERIODS[number];
 
+// ── Cost chart periods ────────────────────────────────────────────────────────
+const COST_PERIODS = [
+  { label: "1 day",   days: 1  },
+  { label: "7 days",  days: 7  },
+  { label: "1 month", days: 30 },
+] as const;
+type CostPeriod = typeof COST_PERIODS[number];
+
+function buildCostData(machines: Machine[], days: number): { date: string; cost: number }[] {
+  const today = new Date();
+  return Array.from({ length: days }, (_, i) => {
+    const d = new Date(today);
+    d.setDate(today.getDate() - (days - 1 - i));
+    const label = days === 1
+      ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleDateString([], { month: "short", day: "numeric" });
+    // deterministic daily cost: sum utilisation-based kWh per machine
+    const dailyCost = machines.reduce((sum, m) => {
+      const u = getMachineUtilization(m._id);
+      // seed per machine+day so values are stable but vary by day
+      const seed = (u.runtimePct + i * 3 + m._id.charCodeAt(0)) % 20;
+      const kwhDay = (u.runtimePct / 100) * (m.maxPowerConsumption ?? 10) * 24 * (0.85 + seed * 0.01);
+      return sum + kwhDay * ENERGY_RATE;
+    }, 0);
+    return { date: label, cost: +dailyCost.toFixed(2) };
+  });
+}
+
 // ── Status bar definitions ────────────────────────────────────────────────────
 const STATUS_BARS = [
   { key: "cutting",     label: "Cutting",       color: "#3b82f6" },
@@ -25,7 +56,6 @@ const STATUS_BARS = [
   { key: "plannedDT",   label: "Planned DT",    color: "#6b7280" },
   { key: "unplannedDT", label: "Unplanned DT",  color: "#f97316" },
 ] as const;
-
 type StatusKey = typeof STATUS_BARS[number]["key"];
 
 function computeHours(machineId: string, totalHours: number): Record<StatusKey, number> {
@@ -44,13 +74,16 @@ function computeHours(machineId: string, totalHours: number): Record<StatusKey, 
   };
 }
 
-// ── Downtime pie data ─────────────────────────────────────────────────────────
-const DOWNTIME_PIE_DATA = [
-  { name: "Maintenance",        value: 35, color: "#3b82f6" },
-  { name: "Unplanned downtime", value: 25, color: "#f97316" },
-  { name: "Planned downtime",   value: 28, color: "#6b7280" },
-  { name: "Broken / fault",     value: 12, color: "#ef4444" },
+// ── Downtime causes (bar chart) ───────────────────────────────────────────────
+const DOWNTIME_CAUSES = [
+  { name: "Tool change",   minutes: 18, pct: 38, color: "#ef4444" },
+  { name: "Material wait", minutes: 12, pct: 25, color: "#f97316" },
+  { name: "Micro-stops",   minutes: 9,  pct: 19, color: "#eab308" },
+  { name: "Setup",         minutes: 5,  pct: 11, color: "#60a5fa" },
+  { name: "Other",         minutes: 3,  pct: 6,  color: "#6b7280" },
 ];
+
+const ENERGY_RATE = 0.15; // €/kWh
 
 // ── Report card helpers ───────────────────────────────────────────────────────
 const STATUS_LABEL: Record<ReportStatus, string> = {
@@ -94,7 +127,6 @@ function CompactReportCard({ report }: { report: Report }) {
   );
 }
 
-// ── Section heading ───────────────────────────────────────────────────────────
 function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
     <h2 className="text-[11px] font-semibold uppercase tracking-widest text-gray-400 dark:text-zinc-500">
@@ -103,17 +135,82 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
   );
 }
 
+function ExportBtn({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      className="flex items-center gap-1 text-xs text-gray-400 dark:text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors px-2 py-1 rounded border border-gray-200 dark:border-zinc-700 hover:border-blue-300 dark:hover:border-blue-700"
+    >
+      <Download className="size-3" />
+      Export
+    </button>
+  );
+}
+
+// ── KPI tile ─────────────────────────────────────────────────────────────────
+function KpiTile({
+  label, value, sub, accent,
+}: { label: string; value: string; sub?: string; accent?: string }) {
+  return (
+    <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm px-5 py-4 flex flex-col gap-1">
+      <span className="text-[10px] font-semibold uppercase tracking-widest text-gray-400 dark:text-zinc-500">
+        {label}
+      </span>
+      <span className={`text-2xl font-extrabold leading-none ${accent ?? "text-gray-900 dark:text-zinc-50"}`}>
+        {value}
+      </span>
+      {sub && <span className="text-xs text-gray-400 dark:text-zinc-500">{sub}</span>}
+    </div>
+  );
+}
+
+// ── Insights ─────────────────────────────────────────────────────────────────
+type InsightType = "warning" | "good" | "info";
+type Insight = { text: string; type: InsightType };
+
+const INSIGHT_STYLE: Record<InsightType, { bar: string; dot: string; text: string }> = {
+  warning: { bar: "bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800", dot: "bg-amber-400", text: "text-amber-700 dark:text-amber-400" },
+  good:    { bar: "bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800",   dot: "bg-green-500",  text: "text-green-700 dark:text-green-400"  },
+  info:    { bar: "bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800",       dot: "bg-blue-400",  text: "text-blue-700 dark:text-blue-400"    },
+};
+
+function InsightBar({ insights }: { insights: Insight[] }) {
+  if (insights.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1.5 mt-1">
+      {insights.map((ins, i) => {
+        const s = INSIGHT_STYLE[ins.type];
+        return (
+          <div key={i} className={`flex items-start gap-2 rounded-lg border px-3 py-2 ${s.bar}`}>
+            <span className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${s.dot}`} />
+            <span className={`text-xs leading-snug ${s.text}`}>{ins.text}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // ── Page ─────────────────────────────────────────────────────────────────────
 export default function OverviewPage() {
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [machineStatus, setMachineStatus] = useState<"loading" | "ok" | "auth" | "empty" | "error">("loading");
   const [period, setPeriod] = useState<Period>(PERIODS[0]);
   const [selectedMachine, setSelectedMachine] = useState<string>("all");
+  const [costPeriod, setCostPeriod] = useState<CostPeriod>(COST_PERIODS[1]);
+  const [dtFilter, setDtFilter] = useState("");
   const { reports } = useNotifications();
+  const { liveKw } = useWebSocket();
 
   useEffect(() => {
     fetchAllMachines()
-      .then((res) => setMachines(Array.isArray(res?.machines) ? res.machines : []))
-      .catch(() => setMachines([]));
+      .then((res) => {
+        if (res?.message === "You need to Login") { setMachineStatus("auth"); return; }
+        const list = Array.isArray(res?.machines) ? res.machines : [];
+        setMachines(list);
+        setMachineStatus(list.length > 0 ? "ok" : "empty");
+      })
+      .catch(() => setMachineStatus("error"));
   }, []);
 
   const activeReports = reports.filter((r) => r.status !== "fixed");
@@ -135,13 +232,182 @@ export default function OverviewPage() {
     return { name: label, value: +total.toFixed(1), color };
   });
 
+  // Power & cost KPIs — fall back to simulated values when WebSocket is silent
+  const wsKwTotal = machines.reduce((sum: number, m: Machine) => sum + (liveKw[m._id] || 0), 0);
+  const totalKw = wsKwTotal > 0
+    ? wsKwTotal
+    : machines.reduce((sum: number, m: Machine) => {
+        const u = getMachineUtilization(m._id);
+        return sum + +(((u.runtimePct / 100) * (m.maxPowerConsumption ?? 10) * 0.75).toFixed(1));
+      }, 0);
+  const hourlyCostEur = totalKw * ENERGY_RATE;
+  const dailyCostEur  = hourlyCostEur * 24;
+
+  const costData = buildCostData(machines, costPeriod.days);
+  const totalCostInPeriod = costData.reduce((s, d) => s + d.cost, 0);
+
+  // Export helpers
+  const exportCostChart = () => {
+    downloadCsv(`energy_cost_${costPeriod.days}d.csv`, [
+      ["Date", "Cost (EUR)"],
+      ...costData.map((d) => [d.date, d.cost]),
+    ]);
+  };
+
+  const exportTimeBreakdown = () => {
+    downloadCsv("time_breakdown.csv", [
+      ["Category", "Hours"],
+      ...chartData.map((d) => [d.name, d.value]),
+    ]);
+  };
+
+  const exportLeaderboard = () => {
+    downloadCsv("utilization_leaderboard.csv", [
+      ["Machine", "Runtime %", "Cutting %", "Cycles"],
+      ...leaderboard.map((m) => {
+        const u = getMachineUtilization(m._id);
+        return [m.name, u.runtimePct, u.cuttingPct, u.cycles];
+      }),
+    ]);
+  };
+
+  const exportDowntimeCauses = () => {
+    downloadCsv("downtime_causes.csv", [
+      ["Cause", "Minutes", "Percent"],
+      ...DOWNTIME_CAUSES.map((d) => [d.name, d.minutes, d.pct]),
+    ]);
+  };
+
+  // ── Insights computation ──────────────────────────────────────────────────
+  const totalHours = Math.max(1, sourceMachines.length * period.hours);
+  const cuttingH   = chartData.find((d) => d.name === "Cutting")?.value      ?? 0;
+  const idleH      = chartData.find((d) => d.name === "Idle")?.value          ?? 0;
+  const unplannedH = chartData.find((d) => d.name === "Unplanned DT")?.value  ?? 0;
+  const plannedH   = chartData.find((d) => d.name === "Planned DT")?.value    ?? 0;
+  const cPct = (cuttingH   / totalHours) * 100;
+  const iPct = (idleH      / totalHours) * 100;
+  const uPct = (unplannedH / totalHours) * 100;
+
+  const timeInsights: Insight[] = [];
+  if (cPct > 55) timeInsights.push({ text: `Machines are actively cutting ${cPct.toFixed(0)}% of the period — excellent throughput`, type: "good" });
+  if (iPct > 25) timeInsights.push({ text: `Idle time is ${iPct.toFixed(0)}% of the period — consider optimizing shift scheduling`, type: "warning" });
+  if (uPct > 15) timeInsights.push({ text: `Unplanned downtime at ${uPct.toFixed(0)}% — preventive maintenance may reduce this`, type: "warning" });
+  if (unplannedH > plannedH * 2 && plannedH > 0) timeInsights.push({ text: `Unplanned downtime is more than twice the planned rate`, type: "warning" });
+  if (uPct < 5 && cPct > 45) timeInsights.push({ text: `Low unplanned downtime this period — operations are well under control`, type: "good" });
+
+  const leaderboardInsights: Insight[] = (() => {
+    if (leaderboard.length === 0) return [];
+    const ins: Insight[] = [];
+    const avg   = leaderboard.reduce((s, m) => s + m.utilPct, 0) / leaderboard.length;
+    const worst = leaderboard[leaderboard.length - 1];
+    const best  = leaderboard[0];
+    const spread = best.utilPct - worst.utilPct;
+
+    if (worst.utilPct < 40)
+      ins.push({ text: `${worst.name} has low utilization (${worst.utilPct}%) — consider rebalancing load`, type: "warning" });
+    else if (leaderboard.every((m) => m.utilPct >= 65))
+      ins.push({ text: `All machines above 65% utilization — fleet is operating efficiently`, type: "good" });
+
+    if (avg > 82)
+      ins.push({ text: `Fleet average utilization is ${avg.toFixed(0)}% — monitor for overloading`, type: "warning" });
+    else if (avg >= 60 && avg <= 82)
+      ins.push({ text: `Fleet average utilization is ${avg.toFixed(0)}% — healthy balance`, type: "good" });
+
+    if (spread > 35 && leaderboard.length > 1)
+      ins.push({ text: `${best.name} (${best.utilPct}%) vs ${worst.name} (${worst.utilPct}%) — large utilization gap, consider rebalancing`, type: "info" });
+
+    return ins;
+  })();
+
+  const downtimeInsights: Insight[] = (() => {
+    const ins: Insight[] = [];
+    const sorted = [...DOWNTIME_CAUSES].sort((a, b) => b.pct - a.pct);
+    if (sorted.length === 0) return ins;
+    const top = sorted[0];
+    if (top.pct > 35)
+      ins.push({ text: `"${top.name}" is the dominant downtime cause at ${top.pct}% — addressing it would have the highest impact`, type: "warning" });
+    const other = DOWNTIME_CAUSES.find((c) => c.name === "Other");
+    if (other && other.pct > 15)
+      ins.push({ text: `${other.pct}% of downtime is unclassified — log specific reasons to improve tracking`, type: "info" });
+    if (sorted.length >= 2) {
+      const topTwo = sorted[0].pct + sorted[1].pct;
+      if (topTwo > 60)
+        ins.push({ text: `"${sorted[0].name}" and "${sorted[1].name}" together account for ${topTwo}% of downtime`, type: "info" });
+    }
+    return ins;
+  })();
+
   return (
     <div className="w-full p-6 flex flex-col gap-6 bg-gray-50 dark:bg-zinc-950 min-h-screen">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-gray-900 dark:text-zinc-50">Overview</h1>
-        <Link to="/app/bigscreen" className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
-          Big screen →
-        </Link>
+        <div className="flex items-center gap-3">
+          <div className="flex rounded-md border border-gray-200 dark:border-zinc-700 overflow-hidden">
+            {PERIODS.map((p) => (
+              <button
+                key={p.label}
+                className={`px-3 py-1.5 text-sm transition-colors ${
+                  period.label === p.label
+                    ? "bg-gray-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
+                    : "bg-white dark:bg-zinc-900 text-gray-600 dark:text-zinc-400 hover:bg-gray-50 dark:hover:bg-zinc-800"
+                }`}
+                onClick={() => setPeriod(p)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <Link to="/app/bigscreen" className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
+            Big screen →
+          </Link>
+        </div>
+      </div>
+
+      {/* ── status banners ── */}
+      {machineStatus === "loading" && (
+        <p className="text-sm text-gray-400 dark:text-zinc-500 animate-pulse">Loading machines…</p>
+      )}
+      {machineStatus === "auth" && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 px-5 py-3 text-sm text-amber-700 dark:text-amber-400">
+          Session expired — please <a href="/login" className="underline font-semibold">log in again</a> to see live data.
+        </div>
+      )}
+      {machineStatus === "error" && (
+        <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 px-5 py-3 text-sm text-red-700 dark:text-red-400">
+          Could not reach the server — check that the backend is running on port 8081.
+        </div>
+      )}
+      {machineStatus === "empty" && (
+        <div className="rounded-xl border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-5 py-3 text-sm text-gray-500 dark:text-zinc-400">
+          No machines found for this account. Add a machine to start seeing data.
+        </div>
+      )}
+
+      {/* ── KPI tiles ── */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <KpiTile
+          label="Machines"
+          value={String(machines.length)}
+          sub={`${activeReports.length} open ticket${activeReports.length !== 1 ? "s" : ""}`}
+        />
+        <KpiTile
+          label="Live Power"
+          value={totalKw > 0 ? `${totalKw.toFixed(1)} kW` : "— kW"}
+          sub="total across all machines"
+          accent="text-blue-600 dark:text-blue-400"
+        />
+        <KpiTile
+          label="Est. Hourly Cost"
+          value={hourlyCostEur > 0 ? `€${hourlyCostEur.toFixed(2)}` : "€—"}
+          sub={`@€${ENERGY_RATE}/kWh`}
+          accent="text-emerald-600 dark:text-emerald-400"
+        />
+        <KpiTile
+          label="Est. Daily Cost"
+          value={dailyCostEur > 0 ? `€${dailyCostEur.toFixed(0)}` : "€—"}
+          sub="24 h projection"
+          accent="text-emerald-600 dark:text-emerald-400"
+        />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -152,8 +418,9 @@ export default function OverviewPage() {
           {/* Time breakdown chart */}
           <section className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <SectionHeading>Time breakdown</SectionHeading>
+              <SectionHeading>Time breakdown — {period.label}</SectionHeading>
               <div className="flex items-center gap-2 flex-wrap">
+                <ExportBtn onClick={exportTimeBreakdown} />
                 <select
                   className="text-sm border border-gray-200 dark:border-zinc-700 rounded-md px-2 py-1 bg-white dark:bg-zinc-900 text-gray-700 dark:text-zinc-300 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   value={selectedMachine}
@@ -164,21 +431,6 @@ export default function OverviewPage() {
                     <option key={m._id} value={m._id}>{m.name}</option>
                   ))}
                 </select>
-                <div className="flex rounded-md border border-gray-200 dark:border-zinc-700 overflow-hidden">
-                  {PERIODS.map((p) => (
-                    <button
-                      key={p.label}
-                      className={`px-3 py-1 text-sm transition-colors ${
-                        period.label === p.label
-                          ? "bg-gray-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
-                          : "bg-white dark:bg-zinc-900 text-gray-600 dark:text-zinc-400 hover:bg-gray-50 dark:hover:bg-zinc-800"
-                      }`}
-                      onClick={() => setPeriod(p)}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
               </div>
             </div>
             <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm p-4">
@@ -206,12 +458,16 @@ export default function OverviewPage() {
                 </BarChart>
               </ResponsiveContainer>
             </div>
+            <InsightBar insights={timeInsights} />
           </section>
 
           {/* Utilization leaderboard */}
           {leaderboard.length > 0 && (
             <section className="flex flex-col gap-3">
-              <SectionHeading>Utilization leaderboard</SectionHeading>
+              <div className="flex items-center justify-between">
+                <SectionHeading>Utilization leaderboard</SectionHeading>
+                <ExportBtn onClick={exportLeaderboard} />
+              </div>
               <div className="rounded-xl border border-gray-200 dark:border-zinc-800 overflow-hidden shadow-sm">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50 dark:bg-zinc-800 text-xs text-gray-500 dark:text-zinc-400 uppercase">
@@ -250,6 +506,7 @@ export default function OverviewPage() {
                   </tbody>
                 </table>
               </div>
+              <InsightBar insights={leaderboardInsights} />
             </section>
           )}
         </div>
@@ -257,39 +514,44 @@ export default function OverviewPage() {
         {/* ── Right column ── */}
         <div className="flex flex-col gap-6">
 
-          {/* Downtime reasons pie */}
+          {/* Downtime causes — bar chart */}
           <section className="flex flex-col gap-3">
-            <SectionHeading>Downtime reasons</SectionHeading>
-            <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm p-4">
-              <ResponsiveContainer width="100%" height={240}>
-                <PieChart>
-                  <Pie
-                    data={DOWNTIME_PIE_DATA}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={60}
-                    outerRadius={95}
-                    paddingAngle={3}
-                    dataKey="value"
-                  >
-                    {DOWNTIME_PIE_DATA.map((entry) => (
-                      <Cell key={entry.name} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip
-                    formatter={(value: number) => [`${value}%`, ""]}
-                    contentStyle={{ fontSize: 12, borderRadius: 8, border: "1px solid #e5e7eb" }}
-                  />
-                  <Legend
-                    iconType="circle"
-                    iconSize={10}
-                    formatter={(value) => (
-                      <span style={{ fontSize: 12 }} className="text-gray-600 dark:text-zinc-400">{value}</span>
-                    )}
-                  />
-                </PieChart>
-              </ResponsiveContainer>
+            <div className="flex items-center justify-between">
+              <SectionHeading>Top downtime causes — {period.label}</SectionHeading>
+              <ExportBtn onClick={exportDowntimeCauses} />
             </div>
+            <input
+              type="text"
+              value={dtFilter}
+              onChange={(e) => setDtFilter(e.target.value)}
+              placeholder="Filter causes…"
+              className="text-sm rounded-lg border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-gray-800 dark:text-zinc-200 placeholder:text-gray-400 dark:placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+            <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm p-5">
+              <div className="flex flex-col gap-3">
+                {DOWNTIME_CAUSES.filter((c) => c.name.toLowerCase().includes(dtFilter.toLowerCase())).map(({ name, minutes, pct, color }) => {
+                  const scaledMin = Math.round(minutes * (period.hours / 24));
+                  return (
+                    <div key={name} className="flex items-center gap-3">
+                      <span className="w-28 text-sm text-gray-600 dark:text-zinc-400 shrink-0">{name}</span>
+                      <div className="flex-1 h-4 rounded-full bg-gray-100 dark:bg-zinc-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-500"
+                          style={{ width: `${pct}%`, backgroundColor: color }}
+                        />
+                      </div>
+                      <span className="text-sm font-semibold text-gray-800 dark:text-zinc-200 w-14 text-right shrink-0 tabular-nums">
+                        {scaledMin} min
+                      </span>
+                      <span className="text-xs text-gray-400 dark:text-zinc-500 w-8 text-right shrink-0 tabular-nums">
+                        {pct}%
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <InsightBar insights={downtimeInsights} />
           </section>
 
           {/* Maintenance Tickets */}
@@ -301,7 +563,6 @@ export default function OverviewPage() {
               </span>
             </SectionHeading>
 
-            {/* status summary */}
             <div className="grid grid-cols-4 gap-2">
               {(["new", "in_progress", "needs_more_time", "fixed"] as const).map((s) => {
                 const count = reports.filter((r) => r.status === s).length;
@@ -320,7 +581,6 @@ export default function OverviewPage() {
               })}
             </div>
 
-            {/* escalated tickets highlight */}
             {reports.some((r) => r.escalation) && (
               <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-orange-50 dark:bg-orange-900/20 border border-orange-200 dark:border-orange-800">
                 <span className="text-orange-600 dark:text-orange-400 text-sm">⬆</span>
@@ -330,7 +590,6 @@ export default function OverviewPage() {
               </div>
             )}
 
-            {/* recent open tickets */}
             {activeReports.length === 0 ? (
               <p className="text-sm text-gray-500 dark:text-zinc-500">No active reports.</p>
             ) : (
@@ -344,6 +603,76 @@ export default function OverviewPage() {
           </section>
         </div>
       </div>
+
+      {/* ── Energy Cost Trend ── */}
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            <SectionHeading>Energy cost trend</SectionHeading>
+            {machines.length > 0 && (
+              <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                Total: €{totalCostInPeriod.toFixed(2)}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <ExportBtn onClick={exportCostChart} />
+            <div className="flex rounded-md border border-gray-200 dark:border-zinc-700 overflow-hidden">
+              {COST_PERIODS.map((p) => (
+                <button
+                  key={p.label}
+                  onClick={() => setCostPeriod(p)}
+                  className={`px-3 py-1 text-sm transition-colors ${
+                    costPeriod.label === p.label
+                      ? "bg-gray-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
+                      : "bg-white dark:bg-zinc-900 text-gray-600 dark:text-zinc-400 hover:bg-gray-50 dark:hover:bg-zinc-800"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm p-4">
+          {machines.length === 0 ? (
+            <p className="text-sm text-gray-400 dark:text-zinc-500 text-center py-8">No machine data available.</p>
+          ) : (
+            <ResponsiveContainer width="100%" height={220}>
+              <LineChart data={costData} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f0f0f0" />
+                <XAxis
+                  dataKey="date"
+                  tick={{ fontSize: 11, fill: "#9ca3af" }}
+                  axisLine={false}
+                  tickLine={false}
+                  interval={costPeriod.days <= 7 ? 0 : Math.floor(costPeriod.days / 6)}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: "#9ca3af" }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(v) => `€${v}`}
+                  width={46}
+                />
+                <Tooltip
+                  formatter={(value: number) => [`€${value.toFixed(2)}`, "Cost"]}
+                  contentStyle={{ fontSize: 12, borderRadius: 8, border: "1px solid #e5e7eb" }}
+                  cursor={{ stroke: "#e5e7eb" }}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="cost"
+                  stroke="#10b981"
+                  strokeWidth={2}
+                  dot={costPeriod.days <= 7}
+                  activeDot={{ r: 5 }}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </section>
     </div>
   );
 }
